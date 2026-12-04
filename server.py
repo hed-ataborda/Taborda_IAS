@@ -2,6 +2,7 @@
 import hashlib
 import hmac
 import html
+import os
 import re
 import secrets
 import sqlite3
@@ -16,11 +17,18 @@ from urllib.parse import parse_qs, urlsplit
 from gmail_mail import GmailError, send_verification
 
 ROOT = Path(__file__).resolve().parent
-DATABASE = ROOT / "database.sqlite"
-PORT = 8000
+DATABASE = Path(os.environ.get("DATABASE_PATH", str(ROOT / "database.sqlite")))
+PUBLIC_URL = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
+PUBLIC_HOST = urlsplit(PUBLIC_URL).netloc
+if PUBLIC_URL and (not PUBLIC_HOST or PUBLIC_URL != "https://" + PUBLIC_HOST):
+    raise ValueError("RENDER_EXTERNAL_URL must be an HTTPS origin.")
+PORT = int(os.environ.get("PORT", "8000"))
+HOST = "0.0.0.0" if PUBLIC_URL else "127.0.0.1"
 WEEK = 7 * 24 * 60 * 60
 COOKIE_NAME = "basic_auth_session"
 COOKIE_OPTIONS = "; Path=/; HttpOnly; SameSite=Strict"
+if PUBLIC_URL:
+    COOKIE_OPTIONS += "; Secure"
 CLEAR_COOKIE = COOKIE_NAME + "=; Max-Age=0" + COOKIE_OPTIONS
 VERIFY_COOKIE = "basic_auth_verification"
 VERIFY_LIFETIME = 10 * 60
@@ -120,7 +128,9 @@ class AuthSite(BaseHTTPRequestHandler):
         body = source.substitute({k: html.escape(v, quote=True) for k, v in values.items()})
         self.reply(status, body.encode(), "text/html; charset=utf-8")
 
-    def local_host(self):
+    def allowed_host(self):
+        if PUBLIC_URL:
+            return self.headers.get("Host") == PUBLIC_HOST
         port = self.server.server_port
         return self.headers.get("Host") in (f"localhost:{port}", f"127.0.0.1:{port}")
 
@@ -148,8 +158,8 @@ class AuthSite(BaseHTTPRequestHandler):
                           (self.session_key(), int(time.time()))).fetchone()
 
     def do_GET(self):
-        if not self.local_host():
-            return self.reply(403, b"Open this site through localhost.")
+        if not self.allowed_host():
+            return self.reply(403, b"Open the site using its assigned address.")
         url = urlsplit(self.path)
         assets = {"/style.css": "text/css", "/script.js": "text/javascript"}
         if url.path in assets:
@@ -197,8 +207,11 @@ class AuthSite(BaseHTTPRequestHandler):
         self.page("login.html", notices.get(url.query, ""))
 
     def do_POST(self):
-        if not self.local_host() or self.headers.get("Origin") != "http://" + self.headers["Host"]:
-            return self.reply(403, b"Open the form on the local site and try again.")
+        if not self.allowed_host():
+            return self.reply(403, b"Open the site using its assigned address.")
+        origin = PUBLIC_URL or "http://" + self.headers["Host"]
+        if self.headers.get("Origin") != origin:
+            return self.reply(403, b"Open the form on the site and try again.")
         if self.headers.get_content_type() != "application/x-www-form-urlencoded":
             return self.reply(415, b"Submit the form on the page.")
         try:
@@ -400,8 +413,9 @@ class AuthSite(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     initialize()
-    with ThreadingHTTPServer(("127.0.0.1", PORT), AuthSite) as server:
-        print(f"Open http://localhost:{PORT} in your browser. Press Ctrl+C to stop.", flush=True)
+    with ThreadingHTTPServer((HOST, PORT), AuthSite) as server:
+        address = PUBLIC_URL or f"http://localhost:{PORT}"
+        print(f"Open {address} in your browser. Press Ctrl+C to stop.", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
